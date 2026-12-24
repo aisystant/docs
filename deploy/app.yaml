@@ -1,0 +1,198 @@
+# =============================================================================
+# docs.system-school.ru — статик-сайт (VitePress), контент в S3-бакете
+# docs-publisher (hb.ru-msk.vkcloud-storage.ru, public-read).
+#
+# Под = stock nginx:1.25-alpine + ConfigMap docs-nginx-template с шаблоном
+# server-блока. Официальный entrypoint nginx-образа рендерит
+# /etc/nginx/templates/*.template -> /etc/nginx/conf.d/ через envsubst,
+# подставляется только S3_UPSTREAM (задаётся env'ом ниже).
+# Имя ключа default.conf.template: рендерится поверх стокового default.conf,
+# который иначе остаётся default server'ом и перехватывает запросы.
+# Логика маппинга URL VitePress повторяет Terraform/nginx-site.conf
+# (бывший S3-прокси на VM): / -> index.html, /dir/ -> dir.html -> dir/index.html,
+# /path -> path.html, ассеты — длинный кеш.
+#
+# Заливка контента и apply этого манифеста — из CI этой репы
+# (workflow vkcloud-k8s-s3-deploy.yaml): изменил values (S3_UPSTREAM,
+# replicas, ресурсы) → пуш в main применит деплой сам.
+# Кеш прокси-пода лежит в emptyDir -> после sync CI делает rollout restart.
+#
+# Балансер (TLS): helm/infra-balancer/balancer.yaml -> upstream docs.docs:80.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: docs-nginx-template
+  namespace: docs
+data:
+  default.conf.template: |
+    # Кеш-прокси на S3-бакет со статикой docs.
+    # S3_UPSTREAM подставляется envsubst'ом из env контейнера при старте.
+    proxy_cache_path /var/cache/nginx/s3 levels=1:2 keys_zone=s3_cache:10m
+                     max_size=500m inactive=60m;
+    proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+
+    # k8s cluster DNS (нужен для runtime-резолва proxy_pass с переменной)
+    resolver 10.254.0.10 valid=30s ipv6=off;
+
+    server {
+      listen 80;
+
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-Frame-Options "SAMEORIGIN" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+      if ($request_method = OPTIONS) { return 204; }
+
+      # Корень -> index.html
+      location = / {
+        proxy_pass http://${S3_UPSTREAM}/index.html;
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 10m;
+      }
+
+      # /dir/ -> dir.html (VitePress .html-конвенция); если нет — @check_index
+      location ~ ^/(.+)/$ {
+        proxy_pass http://${S3_UPSTREAM}/$1.html;
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_intercept_errors on;
+        error_page 404 = @check_index;
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 10m;
+      }
+
+      # /path без расширения -> path.html
+      location ~ ^/(?!.*\.).+$ {
+        proxy_pass http://${S3_UPSTREAM}$uri.html;
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 10m;
+      }
+
+      # Хешированные ассеты vitepress — длинный кеш
+      location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
+        proxy_pass http://${S3_UPSTREAM};
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 30d;
+        add_header Cache-Control "public, immutable";
+      }
+
+      # html — короткий кеш (s3 sync обновляет контент часто)
+      location ~* \.html$ {
+        proxy_pass http://${S3_UPSTREAM};
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 10m;
+        add_header Cache-Control "public, must-revalidate";
+      }
+
+      # fallback -> index.html
+      location / {
+        proxy_pass http://${S3_UPSTREAM}/index.html;
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 10m;
+      }
+
+      location = /health {
+        access_log off;
+        return 200 "OK";
+        add_header Content-Type text/plain;
+      }
+
+      error_page 404 /404.html;
+      location = /404.html {
+        proxy_pass http://${S3_UPSTREAM}/404.html;
+        proxy_set_header Host ${S3_UPSTREAM};
+        internal;
+      }
+
+      # $uri уже заканчивается на '/' -> ${uri}index.html
+      location @check_index {
+        proxy_pass http://${S3_UPSTREAM}${uri}index.html;
+        proxy_set_header Host ${S3_UPSTREAM};
+        proxy_cache s3_cache;
+        proxy_cache_valid 200 10m;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docs
+  namespace: docs
+  labels:
+    app: docs
+spec:
+  # 1 реплика достаточно: сервис не критичный, контент статичен и живёт в S3.
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: docs
+  template:
+    metadata:
+      labels:
+        app: docs
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.25-alpine
+        ports:
+        - containerPort: 80
+          name: http
+        env:
+        - name: S3_UPSTREAM
+          value: "docs-publisher.hb.ru-msk.vkcloud-storage.ru"
+        volumeMounts:
+        - name: template
+          mountPath: /etc/nginx/templates
+          readOnly: true
+        - name: cache
+          mountPath: /var/cache/nginx
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 80
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 80
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "64Mi"
+          limits:
+            cpu: "300m"
+            memory: "256Mi"
+      volumes:
+      - name: template
+        configMap:
+          name: docs-nginx-template
+      - name: cache
+        emptyDir:
+          sizeLimit: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: docs
+  namespace: docs
+spec:
+  selector:
+    app: docs
+  ports:
+  - name: http
+    port: 80
+    targetPort: 80
+    protocol: TCP

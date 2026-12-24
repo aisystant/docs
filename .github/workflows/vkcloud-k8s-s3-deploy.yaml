@@ -1,9 +1,11 @@
 name: Deploy Docs to VK S3 (k8s)
 
-# Параллельный деплой в S3-бакет docs-publisher для миграции docs.system-school.ru
-# на k8s (под-nginx проксирует бакет, см. vkcloud-infrastracture/helm/docs).
-# Пока идёт переходный период — живёт РЯДОМ с vkcloud-s3-static-deploy.yaml (rsync→VM).
-# После переключения DNS на LB кластера — старый rsync-workflow выключить/удалить.
+# Деплой docs.system-school.ru: build VitePress → sync в S3-бакет docs-publisher
+# → apply k8s-манифестов deploy/ → rollout restart (сброс emptyDir-кеша прокси).
+# Старый rsync-деплой на VM — vkcloud-s3-static-deploy.yaml.deprecated.
+#
+# Манифесты пода-прокси живут в ЭТОЙ репе (deploy/app.yaml + namespace.yaml):
+# меняешь values (S3_UPSTREAM, replicas, ресурсы) — пуш применяет деплой сам.
 #
 # Публичный репо: вся инфра-специфика в vars/secrets, в коде не светится.
 #   vars.DOCS_S3_ENDPOINT   — endpoint S3 (https://...)
@@ -83,5 +85,7 @@ jobs:
         mkdir -p ~/.kube
         printf '%s' "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
         chmod 600 ~/.kube/config
+        # Манифесты из ./deploy (корень репы — run идёт из ./docs).
+        kubectl apply -f "$GITHUB_WORKSPACE/deploy/"
         kubectl -n docs rollout restart deployment/docs
         kubectl -n docs rollout status deployment/docs --timeout=120s
