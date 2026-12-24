@@ -61,6 +61,20 @@ jobs:
         aws --endpoint-url "$DOCS_S3_ENDPOINT" \
             s3 sync ./.vitepress/dist "s3://$DOCS_S3_BUCKET" --delete
 
+    # kubeconfig использует exec-плагин client-keystone-auth — собираем его
+    # из cloud-provider-openstack (как в payment-service/deploy-vk.yml).
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.22'
+
+    - name: Install client-keystone-auth
+      run: |
+        git clone --depth 1 --branch v1.34.0 https://github.com/kubernetes/cloud-provider-openstack.git /tmp/cloud-provider-openstack
+        (cd /tmp/cloud-provider-openstack && go build -o /tmp/client-keystone-auth ./cmd/client-keystone-auth)
+        sudo install -m 0755 /tmp/client-keystone-auth /usr/local/bin/client-keystone-auth
+        command -v client-keystone-auth
+
     - name: Restart proxy pods (drop emptyDir cache)
       env:
         KUBECONFIG_B64: ${{ secrets.VK_KUBECONFIG_B64 }}
