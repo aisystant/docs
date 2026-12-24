@@ -1,0 +1,73 @@
+name: Deploy Docs to VK S3 (k8s)
+
+# Параллельный деплой в S3-бакет docs-publisher для миграции docs.system-school.ru
+# на k8s (под-nginx проксирует бакет, см. vkcloud-infrastracture/helm/docs).
+# Пока идёт переходный период — живёт РЯДОМ с vkcloud-s3-static-deploy.yaml (rsync→VM).
+# После переключения DNS на LB кластера — старый rsync-workflow выключить/удалить.
+#
+# Публичный репо: вся инфра-специфика в vars/secrets, в коде не светится.
+#   vars.DOCS_S3_ENDPOINT   — endpoint S3 (https://...)
+#   vars.DOCS_S3_BUCKET     — имя бакета
+#   secrets.DOCS_S3_ACCESS_KEY / secrets.DOCS_S3_SECRET_KEY — ключи S3
+#   secrets.VK_KUBECONFIG_B64 — kubeconfig кластера (rollout restart после sync:
+#                               кеш прокси-подов лежит в emptyDir → обнуляется)
+#   secrets.VK_OS_PASSWORD    — пароль keystone для client-keystone-auth
+#                               (exec-плагин в kubeconfig читает его из env)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: vkcloud-k8s-s3-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOCS_S3_ENDPOINT: ${{ vars.DOCS_S3_ENDPOINT }}
+  DOCS_S3_BUCKET: ${{ vars.DOCS_S3_BUCKET }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        working-directory: ./docs
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+        cache-dependency-path: docs/package-lock.json
+
+    - name: Install dependencies
+      run: npm ci
+
+    - name: Build static files
+      run: npm run docs:build
+
+    - name: Sync to S3 (aws-cli preinstalled on runner)
+      env:
+        AWS_ACCESS_KEY_ID: ${{ secrets.DOCS_S3_ACCESS_KEY }}
+        AWS_SECRET_ACCESS_KEY: ${{ secrets.DOCS_S3_SECRET_KEY }}
+        AWS_EC2_METADATA_DISABLED: "true"
+      run: |
+        aws --endpoint-url "$DOCS_S3_ENDPOINT" \
+            s3 sync ./.vitepress/dist "s3://$DOCS_S3_BUCKET" --delete
+
+    - name: Restart proxy pods (drop emptyDir cache)
+      env:
+        KUBECONFIG_B64: ${{ secrets.VK_KUBECONFIG_B64 }}
+        OS_PASSWORD: ${{ secrets.VK_OS_PASSWORD }}
+      run: |
+        mkdir -p ~/.kube
+        printf '%s' "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+        chmod 600 ~/.kube/config
+        kubectl -n docs rollout restart deployment/docs
+        kubectl -n docs rollout status deployment/docs --timeout=120s

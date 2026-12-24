@@ -1,3 +1,7 @@
+# DEPRECATED 2026-12-24: docs.system-school.ru переехал в k8s (ns docs, k8s-sys)
+# + S3-бакет docs-publisher. Актуальный деплой — vkcloud-k8s-s3-deploy.yaml.
+# Файл переименован в .deprecated чтобы GitHub Actions его не подхватывал.
+# Оставлен для истории: последний знавший rsync→VM deploy.
 name: Deploy Static Docs to VK VM!
 on:
   push:
